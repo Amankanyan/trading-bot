@@ -7,6 +7,7 @@ import uuid
 import signal
 import calendar
 import logging
+from datetime import datetime
 import unicodedata
 import requests
 from typing import Dict, Any, List, Optional, Tuple
@@ -15,6 +16,14 @@ from kalshi_python.api_client import KalshiAuth
 # All state lives next to this script, not in the current working directory,
 # so running the bot from another folder cannot orphan its position file.
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    """Parse an env var as a boolean. Accepts 1/true/yes/on (any case)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 # =====================================================================
 # LOGGING SETUP (file + console, so a live run is actually observable)
@@ -32,28 +41,34 @@ logging.basicConfig(
 # SYSTEM & RISK CONFIGURATION
 # =====================================================================
 # KALSHI_ENV=prod trades real money. Default is the demo exchange.
-KALSHI_ENV = os.environ.get("KALSHI_ENV", "demo").lower()
-# DRY_RUN=1 evaluates and logs every decision but never sends an order.
-DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
+KALSHI_ENV = os.environ.get("KALSHI_ENV", "demo").strip().lower()
+# DRY_RUN evaluates and logs every decision but never sends an order.
+# Default is SAFE (on): live trading needs an explicit DRY_RUN=0. The old
+# default ("0") plus an exact =="1" check meant DRY_RUN=true / True silently
+# ran live, and a missing env var on a prod machine traded real money.
+DRY_RUN = _env_flag("DRY_RUN", True)
 
-# Demo and production are separate Kalshi accounts with separate API keys.
-# The right credential set is picked by KALSHI_ENV; explicit env vars still win.
-_DEMO_KEY_ID = "a2f667f6-7a9a-48f1-b138-ccff1d3e177f"
+# Kalshi credentials come ONLY from the environment (local shell / .env) or
+# GitHub Actions secrets. No key ID is hardcoded here: a key ID used to live
+# in this public file, identifying the prod account to any reader. If
+# KALSHI_KEY_ID is unset the signer fails fast in preflight instead of
+# trading on the wrong account.
 _DEMO_KEY_PATH = os.path.join(BASE_DIR, "private_key.pem")
-_PROD_KEY_ID = "7fa83fcd-4cfb-445f-a33f-d37e79d54b90"
 _PROD_KEY_PATH = os.path.join(BASE_DIR, "private_key_prod.pem")
 
 # .strip() everywhere here: a trailing newline from copy-pasting a secret
 # into GitHub's UI (or a shell) is invisible but breaks the KEY_ID the
 # moment it's used as an HTTP header value ("Invalid ... return character(s)
 # in header value"), and silently mismatches the pinned key path otherwise.
-KALSHI_KEY_ID = os.environ.get(
-    "KALSHI_KEY_ID", _PROD_KEY_ID if KALSHI_ENV == "prod" else _DEMO_KEY_ID
-).strip()
+KALSHI_KEY_ID = os.environ.get("KALSHI_KEY_ID", "").strip()
 KALSHI_KEY_PATH = os.environ.get(
     "KALSHI_KEY_PATH", _PROD_KEY_PATH if KALSHI_ENV == "prod" else _DEMO_KEY_PATH
 ).strip()
-ODDS_API_KEY = os.environ.get("ODDS_API_KEY", "d71d5fe01a2b95e83abf43c1137ac323").strip()
+# The odds-api key comes ONLY from the environment / GitHub secret
+# ODDS_API_KEY. A real key used to be hardcoded on this line in a public
+# repo: ROTATE that key on the-odds-api dashboard before merging, because
+# anyone who ever saw this repo can still use the old one until then.
+ODDS_API_KEY = os.environ.get("ODDS_API_KEY", "").strip()
 
 MAX_RISK_PER_TRADE = 0.02          # Hard cap: 2% risk per trade
 MAX_TOTAL_EXPOSURE = 0.20          # Hard cap: 20% max portfolio exposure
@@ -61,7 +76,10 @@ MAX_TOTAL_EXPOSURE = 0.20          # Hard cap: 20% max portfolio exposure
 # turned out to be below the noise floor: proportional devigging alone was
 # worth ~1pp of fake edge (see get_devigged_probs), and of the first 16
 # settled paper trades every sub-1.4% edge lost (0W-12L) while both >3.9%
-# edges won. A threshold under the model's own error bar just samples that
+# edges won. (Ledger re-check Dec 2026: first 16 trades, sub-1.4% edges were
+# 0W-3L and sub-2% edges were 1W-11L, not 0W-12L — the old comment overstated
+# it; the conclusion, that sub-2% edges lose, still holds.) A threshold under
+# the model's own error bar just samples that
 # error. Equally important, it must not sit below LIVE_MIN_EV_FLOOR: paper
 # trading is only evidence about live trading if both use the same entry
 # rule, and a 0.5% paper threshold was validating a strategy that live mode
@@ -71,6 +89,15 @@ MIN_EV_THRESHOLD = 0.02
 # preflight() refuses to start live (non-DRY_RUN) trading below this floor,
 # so a forgotten env var cannot put real money on sub-noise "edges".
 LIVE_MIN_EV_FLOOR = 0.02
+# Ledger evidence (paper_trades_prod.json, 28 closed trades, checked Dec 2026):
+# sub-20c entries went 2W-19L for -$22.90 while 20-40c entries went 3W-4L
+# for +$13.11. An absolute +2c EV threshold is a 20% return on a 10c
+# contract but only 2.5% on an 80c one, so it systematically over-buys
+# cheap longshots whose "edge" is mostly devigging noise.
+MIN_PRICE_CENTS = 20               # Skip entries below 20c (env: none, deliberate)
+# Draw (Tie) bets went 0W-4L for -$17.11; non-draw trades net +$7.32 over
+# the same ledger. Draws are off unless DRAW_BETS_ENABLED=1 is set.
+DRAW_BETS_ENABLED = _env_flag("DRAW_BETS_ENABLED", False)
 HARD_STOP_LOSS_PROB = 0.32         # Absolute floor: liquidate if win prob < 32%
 STOP_LOSS_EDGE_DROP = 0.15         # Relative floor: liquidate if prob falls 15pp below entry prob
 MAX_SLIPPAGE_PCT = 0.30            # Slippage floor: reject bids below 70% of fair value
@@ -82,7 +109,8 @@ MAX_MARKET_PAGES = 20              # Pagination safety cap
 # state file lets one environment's reconciliation purge the other's
 # legitimate positions as "settled" the moment it sees them missing.
 POSITIONS_FILE = os.path.join(BASE_DIR, f"active_positions_{KALSHI_ENV}.json")
-FALLBACK_BANKROLL = 500.0          # Used only if live balance fetch fails
+FALLBACK_BANKROLL = 500.0          # Notional bankroll for DRY_RUN sizing only.
+                                 # NEVER a substitute for a failed live balance fetch.
 MAX_ORDER_AGE_SECONDS = 900        # Cancel a resting entry order after 15 minutes
 # DRY_RUN never places an order, so it never learns whether an entry it
 # would have taken was actually right. This is a separate paper-trading
@@ -97,6 +125,15 @@ API_BASE = (
     if KALSHI_ENV == "prod"
     else "https://demo-api.kalshi.co" + API_PATH_PREFIX
 )
+# QUOTA (verified Dec 2026): the-odds-api Starter plan = 500 requests/month,
+# resetting on the 1st of each month; 1 credit per league odds request
+# (regions=eu, bookmakers=pinnacle). This bot spends 12 credits/cycle (one
+# per league below); the GitHub Actions cron runs 9x/week, i.e. ~38-40
+# runs/month x 12 = ~456-480 credits/month, leaving only ~20-45 headroom.
+# DO NOT raise the cron frequency or add odds-api calls per cycle without
+# re-doing this maths. /v4/sports (quota check) is free and costs 0 credits;
+# each manual workflow_dispatch run costs 12 credits. The engine already
+# stops fetching leagues once x-requests-remaining drops below MIN_ODDS_QUOTA.
 # The odds API free tier allows ~500 requests/month, and each league costs one
 # request per cycle. Scanning every soccer league the-odds-api offers (45+)
 # would burn the monthly quota in hours, so this is a deliberately curated
@@ -195,38 +232,71 @@ def _teams_match(name_a: str, name_b: str) -> bool:
 
 # The generated SDK models silently drop fields this bot depends on
 # (yes_sub_title, orderbook_fp, balance_dollars), so all calls go over raw REST.
-_signer = KalshiAuth(KALSHI_KEY_ID, KALSHI_KEY_PATH)
+# The signer is built lazily (not at import time): if the key file is missing,
+# preflight() must report it and exit cleanly instead of the module crashing
+# on import before preflight ever runs.
+_signer = None
+
+
+def _get_signer():
+    global _signer
+    if _signer is None:
+        _signer = KalshiAuth(KALSHI_KEY_ID, KALSHI_KEY_PATH)
+    return _signer
 
 def kalshi_get(endpoint: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Signed GET against the Kalshi REST API, returning the raw JSON body."""
-    headers = _signer.create_auth_headers("GET", API_PATH_PREFIX + endpoint)
+    headers = _get_signer().create_auth_headers("GET", API_PATH_PREFIX + endpoint)
     resp = requests.get(API_BASE + endpoint, headers=headers, params=params or {}, timeout=15)
     resp.raise_for_status()
     return resp.json()
 
 def kalshi_post(endpoint: str, body: Dict[str, Any]) -> Dict[str, Any]:
     """Signed POST against the Kalshi REST API, returning the raw JSON body."""
-    headers = _signer.create_auth_headers("POST", API_PATH_PREFIX + endpoint)
+    headers = _get_signer().create_auth_headers("POST", API_PATH_PREFIX + endpoint)
     headers["Content-Type"] = "application/json"
     resp = requests.post(API_BASE + endpoint, headers=headers, json=body, timeout=15)
     if resp.status_code >= 400:
-        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text}")
+        # Log status + endpoint only: resp.text can carry sensitive payloads.
+        raise RuntimeError(f"HTTP {resp.status_code} on POST {endpoint}")
     return resp.json()
 
 # =====================================================================
 # STATE & PERSISTENCE LAYER
 # =====================================================================
 
+# Set when a state file fails to load: save_*() then refuse to write, so a
+# corrupt file can never be overwritten by an empty state in the same run.
+_POSITIONS_CORRUPT = False
+_LEDGER_CORRUPT = False
+
+
+def _quarantine_corrupt(path: str, exc: Exception) -> str:
+    """Move a corrupt state file aside (never delete it) and return its new path."""
+    backup = f"{path}.corrupt-{int(time.time())}"
+    try:
+        os.replace(path, backup)
+    except Exception:
+        backup = path
+    logging.critical(f"State corruption detected in {path}: {exc} (moved to {backup})")
+    return backup
+
+
 def load_positions() -> Dict[str, Any]:
+    global _POSITIONS_CORRUPT
     if os.path.exists(POSITIONS_FILE):
         try:
             with open(POSITIONS_FILE, "r") as f:
                 return json.load(f)
         except Exception as e:
-            logging.critical(f"State corruption detected in {POSITIONS_FILE}: {e}")
+            _quarantine_corrupt(POSITIONS_FILE, e)
+            _POSITIONS_CORRUPT = True
     return {}
 
 def save_positions(positions: Dict[str, Any]) -> None:
+    if _POSITIONS_CORRUPT:
+        logging.error("Refusing to save positions: local state failed to load, not overwriting it.")
+        return
     try:
         with open(POSITIONS_FILE + ".tmp", "w") as f:
             json.dump(positions, f, indent=4)
@@ -241,15 +311,20 @@ active_positions = load_positions()
 # =====================================================================
 
 def load_paper_ledger() -> Dict[str, Any]:
+    global _LEDGER_CORRUPT
     if os.path.exists(PAPER_LEDGER_FILE):
         try:
             with open(PAPER_LEDGER_FILE, "r") as f:
                 return json.load(f)
         except Exception as e:
-            logging.critical(f"State corruption detected in {PAPER_LEDGER_FILE}: {e}")
+            _quarantine_corrupt(PAPER_LEDGER_FILE, e)
+            _LEDGER_CORRUPT = True
     return {"open": {}, "closed": [], "wins": 0, "losses": 0, "total_pnl": 0.0}
 
 def save_paper_ledger(ledger: Dict[str, Any]) -> None:
+    if _LEDGER_CORRUPT:
+        logging.error("Refusing to save paper ledger: local state failed to load, not overwriting it.")
+        return
     try:
         with open(PAPER_LEDGER_FILE + ".tmp", "w") as f:
             json.dump(ledger, f, indent=4)
@@ -335,7 +410,10 @@ def resolve_paper_trades() -> None:
 # ACCOUNT & DYNAMIC EXPOSURE CALCULATIONS
 # =====================================================================
 
-def get_live_bankroll() -> float:
+def get_live_bankroll() -> Optional[float]:
+    """Live balance, or None if it cannot be fetched. Callers must not size
+    trades off a guessed balance: a $500 fallback is indistinguishable from
+    a real $500.00 balance and would silently mis-size every order."""
     try:
         data = kalshi_get("/portfolio/balance")
         if "balance_dollars" in data:
@@ -344,8 +422,8 @@ def get_live_bankroll() -> float:
             return float(data["balance"]) / 100.0
         raise ValueError("No balance field in response")
     except Exception as e:
-        logging.error(f"Failed to fetch live balance, using fallback bankroll: {e}")
-        return FALLBACK_BANKROLL
+        logging.error(f"Failed to fetch live balance: {e}")
+        return None
 
 def current_total_exposure() -> float:
     """
@@ -704,10 +782,12 @@ def parse_orderbook(ob_response: Any) -> Tuple[Optional[int], Optional[int]]:
 
     return best_ask, best_bid
 
-def fetch_exchange_positions() -> Dict[str, Dict[str, Any]]:
+def fetch_exchange_positions() -> Optional[Dict[str, Dict[str, Any]]]:
     """
     Return {ticker: {"count": int, "cost_basis": float}} for every open
-    position the exchange reports.
+    position the exchange reports, or None if the exchange could not be
+    reached. None is NOT the same as "no positions": callers must skip any
+    purge when it is returned, or one Kalshi outage wipes local tracking.
     """
     result: Dict[str, Dict[str, Any]] = {}
     try:
@@ -726,6 +806,7 @@ def fetch_exchange_positions() -> Dict[str, Dict[str, Any]]:
                 result[ticker] = {"count": qty, "cost_basis": basis}
     except Exception as e:
         logging.error(f"Failed to fetch exchange positions: {e}")
+        return None
     return result
 
 
@@ -736,6 +817,11 @@ def reconcile_with_exchange() -> None:
     leave a real position that no stop-loss ever looks at.
     """
     exchange = fetch_exchange_positions()
+    if exchange is None:
+        # Exchange unreachable: do NOT purge anything. Purging here used to
+        # treat an outage exactly like "every position settled".
+        logging.warning("Reconcile skipped: exchange positions unavailable, keeping local state.")
+        return
     if not exchange and not active_positions:
         return
 
@@ -880,6 +966,41 @@ def resolve_pending_order(ticker: str) -> None:
 # MAIN EXECUTION ENGINE
 # =====================================================================
 
+def _parse_odds_ts(value: str) -> Optional[float]:
+    """Parse an odds-api timestamp (ISO-8601, with or without fractional
+    seconds / Z suffix) to epoch seconds; None if unparseable."""
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, AttributeError):
+        pass
+    try:
+        return float(calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ")))
+    except (ValueError, TypeError):
+        return None
+
+
+def _pinnacle_bookmaker(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The Pinnacle bookmaker entry for an event, or None. Never assume
+    bookmakers[0] is Pinnacle: the API order is not part of the contract."""
+    for book in event.get("bookmakers") or []:
+        if str(book.get("key", "")).lower() == "pinnacle":
+            return book
+    return None
+
+
+def _pinnacle_h2h_outcomes(event: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """Pinnacle h2h (match-winner) outcomes for an event, or None if the
+    bookmaker or the h2h market is missing. Devigging any other market
+    would silently price the wrong thing."""
+    book = _pinnacle_bookmaker(event)
+    if book is None:
+        return None
+    for market in book.get("markets") or []:
+        if str(market.get("key", "")).lower() == "h2h":
+            return market.get("outcomes")
+    return None
+
+
 def fetch_league_odds(sport_key: str) -> Tuple[Optional[List[Dict[str, Any]]], Optional[int]]:
     """Fetch Pinnacle odds for one league. Returns (events, requests_remaining)."""
     res = requests.get(
@@ -905,6 +1026,9 @@ def run_trading_engine() -> None:
         bankroll = FALLBACK_BANKROLL
     else:
         bankroll = get_live_bankroll()
+        if bankroll is None:
+            logging.error("Live balance unavailable — aborting cycle, no orders placed.")
+            return
     committed_this_cycle = 0.0
 
     # 1. Fetch Sharp Odds for every configured league, stopping early if quota runs low.
@@ -951,13 +1075,14 @@ def run_trading_engine() -> None:
     # --- STEP 1: GLOBAL DATA INGESTION (DECOUPLED FROM ENTRY LOCKOUTS) ---
     for sport_key, events in events_by_league.items():
         for event in events:
-            try:
-                pinnacle_outcomes = event['bookmakers'][0]['markets'][0]['outcomes']
-                devigged_probs = get_devigged_probs(pinnacle_outcomes)
-                for team_name, prob in devigged_probs.items():
-                    sharp_probabilities[(sport_key, team_name)] = prob
-            except (IndexError, KeyError):
+            pinnacle_outcomes = _pinnacle_h2h_outcomes(event)
+            if pinnacle_outcomes is None:
                 continue
+            devigged_probs = get_devigged_probs(pinnacle_outcomes)
+            if not devigged_probs:
+                continue
+            for team_name, prob in devigged_probs.items():
+                sharp_probabilities[(sport_key, team_name)] = prob
 
     # --- STEP 2: ALPHA ENTRY ENGINE ---
     for sport_key, events in events_by_league.items():
@@ -980,16 +1105,24 @@ def run_trading_engine() -> None:
             if match_ts and (match_ts - now_ts) <= PRE_MATCH_LOCKOUT_SECONDS:
                 continue
 
-            try:
-                last_update = event['bookmakers'][0].get('last_update')
-                if last_update:
-                    update_ts = calendar.timegm(time.strptime(last_update, "%Y-%m-%dT%H:%M:%SZ"))
-                    if (now_ts - update_ts) > MAX_ODDS_AGE_SECONDS:
-                        continue
-
-                pinnacle_outcomes = event['bookmakers'][0]['markets'][0]['outcomes']
-                devigged_probs = get_devigged_probs(pinnacle_outcomes)
-            except (IndexError, KeyError):
+            pinnacle_book = _pinnacle_bookmaker(event)
+            if pinnacle_book is None:
+                continue
+            last_update = pinnacle_book.get('last_update')
+            if last_update:
+                # A bad timestamp used to kill the whole cycle (ValueError
+                # was not caught here): unparseable now means "skip this
+                # event", never "abort the engine and its stop-losses".
+                update_ts = _parse_odds_ts(last_update)
+                if update_ts is None:
+                    continue
+                if (now_ts - update_ts) > MAX_ODDS_AGE_SECONDS:
+                    continue
+            pinnacle_outcomes = _pinnacle_h2h_outcomes(event)
+            if pinnacle_outcomes is None:
+                continue
+            devigged_probs = get_devigged_probs(pinnacle_outcomes)
+            if not devigged_probs:
                 continue
 
             home_team = event.get("home_team", "")
@@ -1008,7 +1141,7 @@ def run_trading_engine() -> None:
                     opponent = away_team if team_name == home_team else home_team
                     matches = find_matching_ticker(team_name, opponent, kalshi_markets)
                     candidates.append((team_name, opponent, true_prob, matches))
-                elif team_name.strip().lower() == "draw":
+                elif team_name.strip().lower() == "draw" and DRAW_BETS_ENABLED:
                     matches = find_tie_ticker(home_team, away_team, kalshi_markets)
                     candidates.append(("Draw", f"{home_team} vs {away_team}", true_prob, matches))
 
@@ -1036,6 +1169,13 @@ def run_trading_engine() -> None:
                     if (best_ask - best_bid) > MAX_SPREAD_CENTS:
                         logging.info(
                             f"SKIP {ticker}: spread {best_ask - best_bid}c > {MAX_SPREAD_CENTS}c"
+                        )
+                        continue
+
+                    if best_ask < MIN_PRICE_CENTS:
+                        logging.info(
+                            f"SKIP {ticker}: ask {best_ask}c < {MIN_PRICE_CENTS}c floor "
+                            f"(sub-20c entries: 2W-19L in the paper ledger)"
                         )
                         continue
 
@@ -1286,7 +1426,7 @@ def preflight() -> bool:
 
     try:
         bankroll = get_live_bankroll()
-        if bankroll == FALLBACK_BANKROLL:
+        if bankroll is None:
             logging.critical("Balance fetch failed — check API key and system clock.")
             ok = False
         else:
