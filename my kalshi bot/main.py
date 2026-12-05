@@ -127,32 +127,33 @@ API_BASE = (
 )
 # QUOTA (verified Dec 2026): the-odds-api Starter plan = 500 requests/month,
 # resetting on the 1st of each month; 1 credit per league odds request
-# (regions=eu, bookmakers=pinnacle). This bot spends 12 credits/cycle (one
+# (regions=eu, bookmakers=pinnacle). This bot spends 6 credits/cycle (one
 # per league below); the GitHub Actions cron runs 9x/week, i.e. ~38-40
-# runs/month x 12 = ~456-480 credits/month, leaving only ~20-45 headroom.
+# runs/month x 6 = ~216-240 credits/month, leaving ~260-284 headroom.
 # DO NOT raise the cron frequency or add odds-api calls per cycle without
 # re-doing this maths. /v4/sports (quota check) is free and costs 0 credits;
-# each manual workflow_dispatch run costs 12 credits. The engine already
+# each manual workflow_dispatch run costs 6 credits. The engine already
 # stops fetching leagues once x-requests-remaining drops below MIN_ODDS_QUOTA.
 # The odds API free tier allows ~500 requests/month, and each league costs one
 # request per cycle. Scanning every soccer league the-odds-api offers (45+)
 # would burn the monthly quota in hours, so this is a deliberately curated
-# set of the highest-profile leagues — the ones most likely to have both
-# a liquid Kalshi match-winner market AND a Pinnacle line to compare it to.
+# set: Europe's Big 5 leagues + the Saudi Pro League — the ones most likely
+# to have both a liquid Kalshi match-winner market AND a Pinnacle line to
+# compare it to. (Dec 2026: UCL/Europa/MLS/Eredivisie/Primeira/SPL/Brazil
+# dropped; UCL was the only one with an open paper trade at the time, and
+# that trade still settles via resolve_paper_trades(), which checks the
+# market by ticker and does not depend on this map — only new UCL entries
+# and UCL stop-losses stop.)
 # odds-api sport key -> Kalshi match-winner series ticker.
+# Saudi keys verified Dec 2026: odds-api "soccer_saudi_arabia_pro_league"
+# (the-odds-api docs) and Kalshi series "KXSAUDIPLGAME" (kalshi.com markets).
 LEAGUE_MAP: Dict[str, str] = {
     "soccer_epl": "KXEPLGAME",
     "soccer_spain_la_liga": "KXLALIGAGAME",
     "soccer_italy_serie_a": "KXSERIEAGAME",
     "soccer_germany_bundesliga": "KXBUNDESLIGAGAME",
     "soccer_france_ligue_one": "KXLIGUE1GAME",
-    "soccer_uefa_champs_league": "KXUCLGAME",
-    "soccer_uefa_europa_league": "KXUELGAME",
-    "soccer_usa_mls": "KXMLSGAME",
-    "soccer_netherlands_eredivisie": "KXEREDIVISIEGAME",
-    "soccer_portugal_primeira_liga": "KXLIGAPORTUGALGAME",
-    "soccer_spl": "KXSCOTTISHPREMGAME",
-    "soccer_brazil_campeonato": "KXBRASILEIROGAME",
+    "soccer_saudi_arabia_pro_league": "KXSAUDIPLGAME",
 }
 SERIES_TO_SPORT: Dict[str, str] = {v: k for k, v in LEAGUE_MAP.items()}
 # NOTE: this value does NOT control the cloud bot's actual cadence. Each
@@ -168,7 +169,7 @@ MIN_ODDS_QUOTA = 10                # Stop pulling more leagues once remaining qu
 # GENERIC CROSS-LEAGUE TEAM MATCHING
 # =====================================================================
 # Odds-api and Kalshi routinely name the same club differently across the
-# 12 leagues above (12 x hand-built alias tables is not maintainable), so
+# 6 leagues above (6 x hand-built alias tables is not maintainable), so
 # matching is done structurally instead: normalize to a token set and
 # require one side's tokens to be a SUBSET of the other's. Subset, not
 # "any shared word" — a plain-intersection check false-matches "Real Madrid"
