@@ -1,16 +1,5 @@
 {
-    "open": {
-        "KXUCLGAME-26DEC09ARSRMA-ARS": {
-            "team": "Arsenal",
-            "opponent": "Real Madrid",
-            "league": "soccer_uefa_champs_league",
-            "price_cents": 41,
-            "net_cost": 0.426933,
-            "true_prob": 0.4672942174106464,
-            "contracts": 20,
-            "opened_ts": 1795747586.7652655
-        }
-    },
+    "open": {},
     "closed": [
         {
             "team": "Rio Ave FC",
@@ -403,9 +392,23 @@
             "won": false,
             "pnl": -9.99875,
             "closed_ts": 1795970308.084207
+        },
+        {
+            "team": "Arsenal",
+            "opponent": "Real Madrid",
+            "league": "soccer_uefa_champs_league",
+            "price_cents": 41,
+            "net_cost": 0.426933,
+            "true_prob": 0.4672942174106464,
+            "contracts": 20,
+            "opened_ts": 1795747586.7652655,
+            "result": "no",
+            "won": false,
+            "pnl": -8.53866,
+            "closed_ts": 1796856993.0189996
         }
     ],
     "wins": 5,
-    "losses": 23,
-    "total_pnl": -9.788955
+    "losses": 24,
+    "total_pnl": -18.327615
 }
