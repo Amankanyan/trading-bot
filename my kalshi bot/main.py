@@ -25,6 +25,29 @@ def _env_flag(name: str, default: bool) -> bool:
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
+
+def _env_float(name: str, default: float) -> float:
+    """Parse a float env var, falling back to the safe default on garbage."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw.strip())
+    except (TypeError, ValueError):
+        logging.warning(f"Ignoring unparseable {name}={raw!r}; using {default}")
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(float(raw.strip()))
+    except (TypeError, ValueError):
+        logging.warning(f"Ignoring unparseable {name}={raw!r}; using {default}")
+        return default
+
 # =====================================================================
 # LOGGING SETUP (file + console, so a live run is actually observable)
 # =====================================================================
@@ -70,9 +93,13 @@ KALSHI_KEY_PATH = os.environ.get(
 # anyone who ever saw this repo can still use the old one until then.
 ODDS_API_KEY = os.environ.get("ODDS_API_KEY", "").strip()
 
-MAX_RISK_PER_TRADE = 0.02          # Hard cap: 2% risk per trade
-MAX_TOTAL_EXPOSURE = 0.20          # Hard cap: 20% max portfolio exposure
-# Minimum +2% EV. Was briefly 0.5% to fill the paper ledger faster, but that
+# Env can only tighten these caps, never loosen them past the hard ceilings:
+# fractional Kelly with a hard per-trade cap is the standard defence against
+# probability-estimation error turning full Kelly into a drawdown machine.
+MAX_RISK_PER_TRADE = min(0.02, max(0.0, _env_float("MAX_RISK_PER_TRADE", 0.02)))
+MAX_TOTAL_EXPOSURE = min(0.20, max(0.0, _env_float("MAX_TOTAL_EXPOSURE", 0.20)))
+KELLY_FRACTION = min(0.25, max(0.0, _env_float("KELLY_FRACTION", 0.25)))  # quarter-Kelly
+# Minimum +5% EV (env MIN_EV_THRESHOLD). Was briefly 0.5% to fill the paper ledger faster, but that
 # turned out to be below the noise floor: proportional devigging alone was
 # worth ~1pp of fake edge (see get_devigged_probs), and of the first 16
 # settled paper trades every sub-1.4% edge lost (0W-12L) while both >3.9%
@@ -85,10 +112,10 @@ MAX_TOTAL_EXPOSURE = 0.20          # Hard cap: 20% max portfolio exposure
 # rule, and a 0.5% paper threshold was validating a strategy that live mode
 # would refuse to run. Cost of this: far fewer entries, so the ledger grows
 # slowly — that is the price of each entry meaning something.
-MIN_EV_THRESHOLD = 0.02
+MIN_EV_THRESHOLD = _env_float("MIN_EV_THRESHOLD", 0.05)
 # preflight() refuses to start live (non-DRY_RUN) trading below this floor,
 # so a forgotten env var cannot put real money on sub-noise "edges".
-LIVE_MIN_EV_FLOOR = 0.02
+LIVE_MIN_EV_FLOOR = max(0.05, _env_float("LIVE_MIN_EV_FLOOR", 0.05))
 # Ledger evidence (paper_trades_prod.json, 28 closed trades, checked Dec 2026):
 # sub-20c entries went 2W-19L for -$22.90 while 20-40c entries went 3W-4L
 # for +$13.11. An absolute +2c EV threshold is a 20% return on a 10c
@@ -101,9 +128,41 @@ DRAW_BETS_ENABLED = _env_flag("DRAW_BETS_ENABLED", False)
 HARD_STOP_LOSS_PROB = 0.32         # Absolute floor: liquidate if win prob < 32%
 STOP_LOSS_EDGE_DROP = 0.15         # Relative floor: liquidate if prob falls 15pp below entry prob
 MAX_SLIPPAGE_PCT = 0.30            # Slippage floor: reject bids below 70% of fair value
-MAX_SPREAD_CENTS = 8               # Reject markets if Bid-Ask spread > 8c
-MAX_ODDS_AGE_SECONDS = 900         # Reject odds data older than 15 minutes
-PRE_MATCH_LOCKOUT_SECONDS = 300    # No new entries within 5 mins of kickoff
+MAX_SPREAD_CENTS = _env_int("MAX_SPREAD_CENTS", 4)  # Reject if spread > 4c
+# A 4c spread on a 20c contract is a 20% round-trip tax; cap spread relative
+# to price as well as absolutely.
+MAX_SPREAD_FRACTION = _env_float("MAX_SPREAD_FRACTION", 0.15)
+MAX_ODDS_AGE_SECONDS = _env_int("MAX_ODDS_AGE_SECONDS", 900)  # odds older than 15m are stale
+# Entry timing window: too close to kickoff means team news/lineups may not be
+# in the sharp price yet (or already moved Kalshi); too far out ties capital
+# up in a price that will move for days. 30m-72h is the default window.
+PRE_MATCH_LOCKOUT_SECONDS = _env_int("PRE_MATCH_LOCKOUT_SECONDS", 1800)
+MAX_HOURS_TO_KICKOFF = _env_float("MAX_HOURS_TO_KICKOFF", 72.0)
+# Edge sanity cap: a >12pp gap between devigged Pinnacle and fee-adjusted
+# Kalshi cost is more likely stale odds / wrong team mapping / mismatched
+# fixture than free money. Reject and log instead of sizing up on it.
+MAX_EDGE = _env_float("MAX_EDGE", 0.12)
+# Probability shrinkage toward the Kalshi midpoint: the sharp probability is
+# an estimate, not truth. Shrinking the gap by 25% before EV/Kelly is a
+# cheap calibration guard against model error (estimation error is exactly
+# what makes naive Kelly overbet).
+PROBABILITY_SHRINKAGE = min(1.0, max(0.0, _env_float("PROBABILITY_SHRINKAGE", 0.75)))
+# Consensus sanity check: if Pinnacle disagrees with the median devigged
+# probability across EU books by more than this, something is stale/mapped
+# wrong. Same odds-api request (1 region, 1 market = 1 credit), no extra quota.
+MAX_CONSENSUS_DIVERGENCE = _env_float("MAX_CONSENSUS_DIVERGENCE", 0.06)
+MIN_CONSENSUS_BOOKS = _env_int("MIN_CONSENSUS_BOOKS", 3)
+# Correlation caps: one bet per match is enforced separately; these stop a
+# single cycle (often one weekend slate) from stacking correlated exposure.
+MAX_NEW_BETS_PER_CYCLE = _env_int("MAX_NEW_BETS_PER_CYCLE", 6)
+MAX_NEW_BETS_PER_LEAGUE_PER_CYCLE = _env_int("MAX_NEW_BETS_PER_LEAGUE_PER_CYCLE", 2)
+# Kalshi-only risk checks between full odds cycles: no odds-api quota spent.
+RISK_CHECK_INTERVAL_SECONDS = _env_int("RISK_CHECK_INTERVAL_SECONDS", 1800)
+# Paper-first gate for live money: ROI over dozens of bets is noise; even CLV
+# needs hundreds of logged bets to read. 100 settled paper trades is a floor,
+# not proof of edge.
+LIVE_MIN_PAPER_TRADES = _env_int("LIVE_MIN_PAPER_TRADES", 100)
+MAX_CONSECUTIVE_PAPER_LOSSES = _env_int("MAX_CONSECUTIVE_PAPER_LOSSES", 8)
 MAX_MARKET_PAGES = 20              # Pagination safety cap
 # Demo and prod are separate accounts with separate positions. A shared
 # state file lets one environment's reconciliation purge the other's
@@ -127,7 +186,7 @@ API_BASE = (
 )
 # QUOTA (verified Dec 2026): the-odds-api Starter plan = 500 requests/month,
 # resetting on the 1st of each month; 1 credit per league odds request
-# (regions=eu, bookmakers=pinnacle). This bot spends 6 credits/cycle (one
+# (regions=eu; all EU books in the same response for the consensus check). This bot spends 6 credits/cycle (one
 # per league below); the GitHub Actions cron runs 9x/week, i.e. ~38-40
 # runs/month x 6 = ~216-240 credits/month, leaving ~260-284 headroom.
 # DO NOT raise the cron frequency or add odds-api calls per cycle without
@@ -338,9 +397,16 @@ paper_ledger = load_paper_ledger()
 def record_paper_entry(
     ticker: str, team: str, opponent: str, sport_key: str,
     price_cents: int, net_cost: float, true_prob: float, contracts: int,
+    extra: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Log a DRY_RUN entry that would have been taken, for later settlement."""
-    paper_ledger["open"][ticker] = {
+    """Log a DRY_RUN entry that would have been taken, for later settlement.
+
+    `extra` carries calibration/CLV fields (entry edge, spread, match key,
+    consensus probability, kickoff time, ...). Closing-line value is filled
+    in later from pre-kickoff Kalshi snapshots; if no snapshot was captured
+    it stays null rather than being invented at settlement.
+    """
+    entry = {
         "team": team,
         "opponent": opponent,
         "league": sport_key,
@@ -349,7 +415,13 @@ def record_paper_entry(
         "true_prob": true_prob,
         "contracts": contracts,
         "opened_ts": time.time(),
+        "closing_mid_cents": None,
+        "clv_cents": None,
+        "clv_pct": None,
     }
+    if extra:
+        entry.update(extra)
+    paper_ledger["open"][ticker] = entry
     save_paper_ledger(paper_ledger)
 
 def resolve_paper_trades() -> None:
@@ -383,6 +455,17 @@ def resolve_paper_trades() -> None:
         entry["won"] = won
         entry["pnl"] = pnl
         entry["closed_ts"] = time.time()
+        # CLV from the last pre-kickoff snapshot (see snapshot_paper_clv).
+        # A settled market's last_price is 0/100 settlement, not a closing
+        # line, so it is deliberately NOT used here.
+        closing_mid = entry.get("closing_mid_cents")
+        if closing_mid is not None and entry.get("price_cents"):
+            entry["clv_cents"] = closing_mid - entry["price_cents"]
+            entry["clv_pct"] = closing_mid / entry["price_cents"] - 1.0
+        else:
+            entry.setdefault("closing_mid_cents", None)
+            entry.setdefault("clv_cents", None)
+            entry.setdefault("clv_pct", None)
         paper_ledger["closed"].append(entry)
         paper_ledger["wins"] += int(won)
         paper_ledger["losses"] += int(not won)
@@ -565,7 +648,7 @@ def calculate_kelly_size(true_prob: float, fee_adjusted_cost: float, bankroll: f
     if f_kelly <= 0.0:
         return 0
 
-    adj_fraction = min(f_kelly * 0.25, MAX_RISK_PER_TRADE)
+    adj_fraction = min(f_kelly * KELLY_FRACTION, MAX_RISK_PER_TRADE)
     max_capital = bankroll * adj_fraction
     contracts = int(max_capital / c)
     return max(0, contracts)
@@ -782,6 +865,151 @@ def parse_orderbook(ob_response: Any) -> Tuple[Optional[int], Optional[int]]:
             best_ask = 100 - max(prices)
 
     return best_ask, best_bid
+
+
+def parse_orderbook_with_depth(ob_response: Any) -> Tuple[Optional[int], Optional[int], Optional[float], Optional[float]]:
+    """(best_ask, best_bid, ask_depth, bid_depth) in cents/contracts.
+
+    Ask depth is the resting NO-bid size at the best NO price (a NO bid at
+    100-ask is the YES ask). Depth matters: a paper fill at the best ask is
+    fiction if only 2 contracts rest there and Kelly wants 30.
+    """
+    best_ask, best_bid = parse_orderbook(ob_response)
+    if not isinstance(ob_response, dict):
+        return best_ask, best_bid, None, None
+    book = ob_response.get("orderbook_fp") or ob_response.get("orderbook") or {}
+
+    def depth_at(levels, target_cents):
+        total = None
+        for lvl in levels or []:
+            try:
+                if _price_to_cents(lvl[0]) == target_cents:
+                    total = (total or 0.0) + float(lvl[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+        return total
+
+    ask_depth = depth_at(book.get("no_dollars") or book.get("no"), 100 - best_ask) if best_ask else None
+    bid_depth = depth_at(book.get("yes_dollars") or book.get("yes"), best_bid) if best_bid else None
+    return best_ask, best_bid, ask_depth, bid_depth
+
+
+def spread_rejection_reason(best_ask: int, best_bid: int) -> Optional[str]:
+    """None if the spread is tradeable, else a human-readable reason."""
+    spread = best_ask - best_bid
+    if spread > MAX_SPREAD_CENTS:
+        return f"spread {spread}c > {MAX_SPREAD_CENTS}c"
+    max_relative = max(1.0, best_ask * MAX_SPREAD_FRACTION)
+    if spread > max_relative:
+        return (f"spread {spread}c > {MAX_SPREAD_FRACTION:.0%} of {best_ask}c ask "
+                f"({max_relative:.1f}c)")
+    return None
+
+
+def shrunk_probability(true_prob: float, best_ask: int, best_bid: int) -> float:
+    """Shrink the sharp probability toward the Kalshi midpoint.
+
+    The midpoint is the exchange's own best estimate; the gap between it and
+    Pinnacle is part signal, part estimation/mapping error. Keeping only
+    PROBABILITY_SHRINKAGE of the gap for EV/Kelly is a calibration guard.
+    """
+    midpoint = (best_ask + best_bid) / 200.0
+    return midpoint + PROBABILITY_SHRINKAGE * (true_prob - midpoint)
+
+
+def edge_rejection_reason(raw_edge: float, ev: float) -> Optional[str]:
+    """None if the edge is plausible and clears the EV gate, else a reason."""
+    if raw_edge > MAX_EDGE:
+        return (f"raw edge {raw_edge*100:.1f}pp > sanity cap {MAX_EDGE*100:.0f}pp "
+                f"(likely stale odds or wrong market mapping)")
+    if ev < MIN_EV_THRESHOLD:
+        return f"EV {ev*100:.2f}% < {MIN_EV_THRESHOLD*100:.2f}%"
+    return None
+
+
+def _normalize_name_key(name: str) -> str:
+    return " ".join(sorted(_normalize_tokens(name or "")))
+
+
+def match_key_for(sport_key: str, home_team: str, away_team: str,
+                  event_ticker: Optional[str] = None,
+                  match_ts: Optional[float] = None) -> str:
+    """Stable one-bet-per-match key. Kalshi event_ticker is preferred; the
+    fallback normalizes league + both teams + kickoff day so the same
+    fixture cannot be entered twice under different legs."""
+    if event_ticker:
+        return f"event:{event_ticker}"
+    day = ""
+    if match_ts:
+        day = datetime.utcfromtimestamp(match_ts).strftime("%Y-%m-%d")
+    teams = "|".join(sorted([_normalize_name_key(home_team), _normalize_name_key(away_team)]))
+    return f"{sport_key}:{day}:{teams}"
+
+
+def _entry_match_key(ticker: str, entry: Dict[str, Any]) -> Optional[str]:
+    if entry.get("match_key"):
+        return entry["match_key"]
+    if entry.get("event_ticker"):
+        return f"event:{entry['event_ticker']}"
+    # Legacy live positions: Kalshi tickers are SERIES-EVENT-LEG, so dropping
+    # the final leg segment recovers the event ticker.
+    if ticker and "-" in ticker:
+        return f"event:{ticker.rsplit('-', 1)[0]}"
+    return None
+
+
+def occupied_match_keys() -> set:
+    """Match keys already bet on: live positions + open paper trades."""
+    keys = set()
+    for ticker, pos in active_positions.items():
+        if pos.get("count", 0) or pos.get("pending_order_id"):
+            key = _entry_match_key(ticker, pos)
+            if key:
+                keys.add(key)
+    for ticker, entry in paper_ledger.get("open", {}).items():
+        key = _entry_match_key(ticker, entry)
+        if key:
+            keys.add(key)
+        else:
+            # Legacy paper entries have team/opponent/league only.
+            keys.add(match_key_for(entry.get("league", ""), entry.get("team", ""),
+                                   entry.get("opponent", "")))
+    return keys
+
+
+def trailing_paper_losses() -> int:
+    count = 0
+    for entry in reversed(paper_ledger.get("closed", [])):
+        if entry.get("won"):
+            break
+        count += 1
+    return count
+
+
+def snapshot_paper_clv() -> None:
+    """Record the latest pre-kickoff Kalshi midpoint for open paper trades.
+
+    This is the closing-line proxy: the last midpoint seen before kickoff.
+    Snapshots after kickoff are ignored (in-play prices are not a closing
+    line). Failures leave the previous snapshot untouched.
+    """
+    changed = False
+    now_ts = time.time()
+    for ticker, entry in paper_ledger.get("open", {}).items():
+        match_ts = entry.get("match_ts")
+        if match_ts and now_ts >= match_ts:
+            continue
+        try:
+            best_ask, best_bid = parse_orderbook(kalshi_get(f"/markets/{ticker}/orderbook"))
+        except Exception as e:
+            logging.warning(f"CLV snapshot failed for {ticker}: {e}")
+            continue
+        if best_ask and best_bid:
+            entry["closing_mid_cents"] = (best_ask + best_bid) / 2.0
+            entry["closing_snapshot_ts"] = now_ts
+            changed = True
+    if changed:
+        save_paper_ledger(paper_ledger)
 
 def fetch_exchange_positions() -> Optional[Dict[str, Dict[str, Any]]]:
     """
@@ -1002,11 +1230,46 @@ def _pinnacle_h2h_outcomes(event: Dict[str, Any]) -> Optional[List[Dict[str, Any
     return None
 
 
+def _bookmaker_h2h_outcomes(book: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    for market in book.get("markets") or []:
+        if str(market.get("key", "")).lower() == "h2h":
+            return market.get("outcomes")
+    return None
+
+
+def consensus_probabilities(event: Dict[str, Any]) -> Dict[str, Tuple[float, int]]:
+    """Median devigged probability per outcome across all books in the event.
+
+    Returns {outcome_name: (median_prob, book_count)}. The median (not mean)
+    is robust to one stale soft book. This is a sanity check on Pinnacle,
+    not a replacement for it: sharp-book consensus beats market average in
+    the literature, so Pinnacle stays the pricing source and consensus only
+    vetoes implausible divergence.
+    """
+    per_outcome: Dict[str, List[float]] = {}
+    for book in event.get("bookmakers") or []:
+        outcomes = _bookmaker_h2h_outcomes(book)
+        if not outcomes:
+            continue
+        probs = get_devigged_probs(outcomes)
+        for name, prob in probs.items():
+            per_outcome.setdefault(name, []).append(prob)
+    result = {}
+    for name, values in per_outcome.items():
+        if len(values) < MIN_CONSENSUS_BOOKS:
+            continue
+        ordered = sorted(values)
+        mid = len(ordered) // 2
+        median = ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
+        result[name] = (median, len(values))
+    return result
+
+
 def fetch_league_odds(sport_key: str) -> Tuple[Optional[List[Dict[str, Any]]], Optional[int]]:
-    """Fetch Pinnacle odds for one league. Returns (events, requests_remaining)."""
+    """Fetch EU-book odds for one league. Returns (events, requests_remaining)."""
     res = requests.get(
         f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/",
-        params={"apiKey": ODDS_API_KEY, "regions": "eu", "bookmakers": "pinnacle"},
+        params={"apiKey": ODDS_API_KEY, "regions": "eu", "markets": "h2h"},  # 1 region x 1 market = 1 credit; all EU books included for consensus check
         timeout=10,
     )
     res.raise_for_status()
@@ -1065,7 +1328,13 @@ def run_trading_engine() -> None:
     for ticker in list(active_positions.keys()):
         resolve_pending_order(ticker)
     reconcile_with_exchange()
+    snapshot_paper_clv()
     resolve_paper_trades()
+    # One bet per match, across live positions, open paper trades, and new
+    # selections this cycle. Correlation caps limit slate stacking.
+    taken_match_keys = occupied_match_keys()
+    new_bets_this_cycle = 0
+    new_bets_by_league: Dict[str, int] = {}
 
     # Keyed by (sport_key, team_name), not team_name alone: a flat team-name
     # key would silently collide if two tracked leagues ever share a club
@@ -1102,8 +1371,15 @@ def run_trading_engine() -> None:
                 except Exception:
                     continue
 
-            # Circuit Breaker: Block entries if match is live or within lockout window
-            if match_ts and (match_ts - now_ts) <= PRE_MATCH_LOCKOUT_SECONDS:
+            # Entry timing window: no live/near-kickoff entries, and nothing
+            # so far out that the price is mostly noise about team news that
+            # has not happened yet. Unknown kickoff = cannot verify = skip.
+            if not match_ts:
+                continue
+            seconds_to_kickoff = match_ts - now_ts
+            if seconds_to_kickoff <= PRE_MATCH_LOCKOUT_SECONDS:
+                continue
+            if seconds_to_kickoff > MAX_HOURS_TO_KICKOFF * 3600:
                 continue
 
             pinnacle_book = _pinnacle_bookmaker(event)
@@ -1128,6 +1404,7 @@ def run_trading_engine() -> None:
 
             home_team = event.get("home_team", "")
             away_team = event.get("away_team", "")
+            consensus = consensus_probabilities(event)
 
             # One candidate per tradeable leg of this fixture: both teams to
             # win, plus the Draw if Pinnacle quoted one (it always does for
@@ -1155,10 +1432,23 @@ def run_trading_engine() -> None:
                         continue
                     if DRY_RUN and ticker in paper_ledger["open"]:
                         continue
+                    if new_bets_this_cycle >= MAX_NEW_BETS_PER_CYCLE:
+                        logging.info("SKIP cycle: max new bets per cycle reached")
+                        continue
+                    if new_bets_by_league.get(sport_key, 0) >= MAX_NEW_BETS_PER_LEAGUE_PER_CYCLE:
+                        logging.info(f"SKIP {ticker}: league correlation cap for {sport_key}")
+                        continue
+                    match_key = match_key_for(
+                        sport_key, home_team, away_team,
+                        event_ticker=m.get("event_ticker"), match_ts=match_ts,
+                    )
+                    if match_key in taken_match_keys:
+                        logging.info(f"SKIP {ticker}: already have a bet on this match ({match_key})")
+                        continue
 
                     try:
                         ob = kalshi_get(f"/markets/{ticker}/orderbook")
-                        best_ask, best_bid = parse_orderbook(ob)
+                        best_ask, best_bid, ask_depth, _bid_depth = parse_orderbook_with_depth(ob)
                     except Exception as e:
                         logging.warning(f"Orderbook read failed for {ticker}: {e}")
                         continue
@@ -1167,10 +1457,9 @@ def run_trading_engine() -> None:
                         logging.info(f"SKIP {ticker}: empty book (ask={best_ask}, bid={best_bid})")
                         continue
 
-                    if (best_ask - best_bid) > MAX_SPREAD_CENTS:
-                        logging.info(
-                            f"SKIP {ticker}: spread {best_ask - best_bid}c > {MAX_SPREAD_CENTS}c"
-                        )
+                    spread_reason = spread_rejection_reason(best_ask, best_bid)
+                    if spread_reason:
+                        logging.info(f"SKIP {ticker}: {spread_reason}")
                         continue
 
                     if best_ask < MIN_PRICE_CENTS:
@@ -1180,22 +1469,44 @@ def run_trading_engine() -> None:
                         )
                         continue
 
+                    # Consensus veto: Pinnacle far from the median EU book is
+                    # a stale/mapping red flag, not an opportunity.
+                    consensus_prob, consensus_books = consensus.get(search_name, (None, 0))
+                    if consensus_prob is not None and abs(true_prob - consensus_prob) > MAX_CONSENSUS_DIVERGENCE:
+                        logging.info(
+                            f"SKIP {ticker}: Pinnacle {true_prob*100:.1f}% diverges from "
+                            f"consensus median {consensus_prob*100:.1f}% "
+                            f"({consensus_books} books) by >{MAX_CONSENSUS_DIVERGENCE*100:.0f}pp"
+                        )
+                        continue
+
                     kalshi_prob = best_ask / 100.0
                     fee = calculate_kalshi_fee(best_ask)
                     net_cost = kalshi_prob + fee
-                    ev = true_prob - net_cost
+                    raw_edge = true_prob - net_cost
+                    adjusted_prob = shrunk_probability(true_prob, best_ask, best_bid)
+                    ev = adjusted_prob - net_cost
 
-                    if ev < MIN_EV_THRESHOLD:
+                    edge_reason = edge_rejection_reason(raw_edge, ev)
+                    if edge_reason:
                         logging.info(
-                            f"SKIP {ticker}: EV {ev*100:.2f}% < {MIN_EV_THRESHOLD*100:.2f}% "
-                            f"(ask {best_ask}c, sharp {true_prob*100:.1f}%)"
+                            f"SKIP {ticker}: {edge_reason} "
+                            f"(ask {best_ask}c, sharp {true_prob*100:.1f}%, "
+                            f"adjusted {adjusted_prob*100:.1f}%)"
                         )
                         continue
 
                     effective_bankroll = bankroll - committed_this_cycle
-                    contracts = calculate_kelly_size(true_prob, net_cost, effective_bankroll)
+                    contracts = calculate_kelly_size(adjusted_prob, net_cost, effective_bankroll)
+                    # Depth cap: never assume more fill than rests at the ask.
+                    if ask_depth is not None and contracts > int(ask_depth):
+                        logging.info(
+                            f"DEPTH CAP {ticker}: Kelly {contracts} > ask depth "
+                            f"{ask_depth:.0f}; sizing to depth"
+                        )
+                        contracts = int(ask_depth)
                     if contracts <= 0:
-                        logging.info(f"SKIP {ticker}: Kelly size resolved to 0 contracts")
+                        logging.info(f"SKIP {ticker}: Kelly/depth size resolved to 0 contracts")
                         continue
 
                     # Exposure gate: use actual trade cost, not fixed percentage
@@ -1211,9 +1522,25 @@ def run_trading_engine() -> None:
 
                     logging.info(
                         f"ALPHA ENTRY: {ticker} | Price: {best_ask}c | "
-                        f"EV: {ev*100:.2f}% | Size: {contracts} | "
-                        f"TrueProb: {true_prob*100:.1f}% | NetCost: {net_cost*100:.1f}c"
+                        f"EV: {ev*100:.2f}% | RawEdge: {raw_edge*100:.2f}pp | Size: {contracts} | "
+                        f"TrueProb: {true_prob*100:.1f}% | AdjustedProb: {adjusted_prob*100:.1f}% | "
+                        f"Spread: {best_ask - best_bid}c | AskDepth: {ask_depth} | "
+                        f"NetCost: {net_cost*100:.1f}c"
                     )
+                    entry_extra = {
+                        "match_key": match_key,
+                        "event_ticker": m.get("event_ticker"),
+                        "match_ts": match_ts,
+                        "entry_edge": ev,
+                        "raw_edge": raw_edge,
+                        "adjusted_prob": adjusted_prob,
+                        "spread_cents": best_ask - best_bid,
+                        "best_bid_cents": best_bid,
+                        "ask_depth": ask_depth,
+                        "consensus_prob": consensus_prob,
+                        "consensus_books": consensus_books,
+                        "hours_to_kickoff": seconds_to_kickoff / 3600.0,
+                    }
                     if DRY_RUN:
                         logging.info(f"[DRY RUN] Would buy {contracts} {ticker} @ {best_ask}c")
                         # The pre-loop skip above guarantees this ticker has no
@@ -1225,8 +1552,12 @@ def run_trading_engine() -> None:
                         record_paper_entry(
                             ticker, search_name, opponent, sport_key,
                             best_ask, net_cost, true_prob, contracts,
+                            extra=entry_extra,
                         )
                         committed_this_cycle += contracts * net_cost
+                        taken_match_keys.add(match_key)
+                        new_bets_this_cycle += 1
+                        new_bets_by_league[sport_key] = new_bets_by_league.get(sport_key, 0) + 1
                         continue
 
                     client_id = new_client_order_id()
@@ -1259,12 +1590,20 @@ def run_trading_engine() -> None:
                             "team": search_name,
                             "league": sport_key,
                             "entry_true_prob": true_prob,
+                            "adjusted_prob": adjusted_prob,
+                            "entry_edge": ev,
+                            "match_key": match_key,
+                            "event_ticker": m.get("event_ticker"),
+                            "match_ts": match_ts,
                             "pending_order_id": order_id if partial else None,
                             "pending_side": "buy" if partial else None,
                             "_order_placed_ts": placed_ts if partial else None,
                             "_pending_filled_applied": filled if partial else None,
                         }
                         committed_this_cycle += filled * net_cost
+                        taken_match_keys.add(match_key)
+                        new_bets_this_cycle += 1
+                        new_bets_by_league[sport_key] = new_bets_by_league.get(sport_key, 0) + 1
                         logging.info(f"FILLED: {ticker} {filled}/{contracts} @ {best_ask}c")
                         save_positions(active_positions)
                     elif order_remaining > 0:
@@ -1274,17 +1613,36 @@ def run_trading_engine() -> None:
                             "team": search_name,
                             "league": sport_key,
                             "entry_true_prob": true_prob,
+                            "adjusted_prob": adjusted_prob,
+                            "entry_edge": ev,
+                            "match_key": match_key,
+                            "event_ticker": m.get("event_ticker"),
+                            "match_ts": match_ts,
                             "pending_order_id": order_id,
                             "pending_side": "buy",
                             "_order_placed_ts": placed_ts,
                             "_pending_filled_applied": 0,
                         }
+                        taken_match_keys.add(match_key)
+                        new_bets_this_cycle += 1
+                        new_bets_by_league[sport_key] = new_bets_by_league.get(sport_key, 0) + 1
                         logging.info(f"RESTING: {ticker} order {order_id} awaiting fill")
                         save_positions(active_positions)
                     else:
                         logging.warning(f"ORDER DEAD: {ticker} order {order_id} — 0 filled, 0 resting.")
 
     # --- STEP 3: DEFENSIVE LIQUIDATION & STOP-LOSS ENGINE ---
+    check_stop_losses(sharp_probabilities)
+
+def check_stop_losses(sharp_probabilities: Optional[Dict[Tuple[str, str], float]] = None) -> None:
+    """Stop-loss / defensive liquidation pass.
+
+    With sharp_probabilities (full cycle) the trigger probability is the
+    devigged Pinnacle price. Without it (Kalshi-only risk checks between
+    cycles, zero odds-api quota) the trigger is the Kalshi midpoint, and
+    only before kickoff: in-play binary prices swing with the score and
+    panic-selling them locks in losses the settlement might not.
+    """
     for ticker in list(active_positions.keys()):
         pos_data = active_positions[ticker]
         if pos_data.get("count", 0) == 0:
@@ -1296,18 +1654,37 @@ def run_trading_engine() -> None:
             continue
 
         team_name = pos_data.get("team")
-        current_prob = sharp_probabilities.get((pos_data.get("league"), team_name))
-
+        current_prob = None
+        prob_source = "pinnacle"
+        fetched_book = None
+        if sharp_probabilities:
+            current_prob = sharp_probabilities.get((pos_data.get("league"), team_name))
         if current_prob is None:
-            # A pre-match odds feed drops fixtures once they kick off, so missing
-            # data is the NORMAL end-state of every position, not an emergency.
-            # Dumping into an unknown book on no information is strictly worse
-            # than holding a binary contract to its automatic settlement.
-            logging.info(
-                f"HOLD TO SETTLEMENT: {ticker} — no pre-match odds for '{team_name}' "
-                f"(match likely in play). Holding {pos_data.get('count', 0)} contracts."
-            )
-            continue
+            # Kalshi-only mode (or sharp feed dropped the fixture): use the
+            # exchange midpoint, but only pre-kickoff. A pre-match odds feed
+            # drops fixtures once they kick off, so missing sharp data is the
+            # NORMAL end-state of every position, not an emergency.
+            match_ts = pos_data.get("match_ts")
+            if match_ts and time.time() >= match_ts:
+                logging.info(
+                    f"HOLD TO SETTLEMENT: {ticker} — match in play, "
+                    f"holding {pos_data.get('count', 0)} contracts."
+                )
+                continue
+            try:
+                fetched_book = parse_orderbook(kalshi_get(f"/markets/{ticker}/orderbook"))
+            except Exception as e:
+                logging.warning(f"Orderbook read failed in risk check for {ticker}: {e}")
+                continue
+            ask_c, bid_c = fetched_book
+            if not ask_c or not bid_c:
+                logging.info(f"HOLD: {ticker} — empty book in risk check.")
+                continue
+            if ask_c - bid_c > 10:
+                logging.info(f"HOLD: {ticker} — book too wide ({ask_c - bid_c}c) to trust midpoint.")
+                continue
+            current_prob = (ask_c + bid_c) / 200.0
+            prob_source = "kalshi_mid"
 
         entry_prob = pos_data.get("entry_true_prob")
 
@@ -1331,12 +1708,15 @@ def run_trading_engine() -> None:
             f"{(entry_prob or 0)*100:.1f}% | Current Sharp Prob: {current_prob*100:.1f}%"
         )
 
-        try:
-            ob = kalshi_get(f"/markets/{ticker}/orderbook")
-            _, best_bid = parse_orderbook(ob)
-        except Exception as e:
-            logging.warning(f"Orderbook read failed during liquidation of {ticker}: {e}")
-            continue
+        if fetched_book is not None:
+            _, best_bid = fetched_book
+        else:
+            try:
+                ob = kalshi_get(f"/markets/{ticker}/orderbook")
+                _, best_bid = parse_orderbook(ob)
+            except Exception as e:
+                logging.warning(f"Orderbook read failed during liquidation of {ticker}: {e}")
+                continue
 
         if not best_bid:
             logging.warning(f"LIQUIDATION ABORTED: {ticker} has no bid to sell into.")
@@ -1399,6 +1779,54 @@ def run_trading_engine() -> None:
         else:
             logging.warning(f"LIQUIDATION UNFILLED: {ticker} sell order got 0 fills at {best_bid}c.")
 
+
+def run_kalshi_only_risk_checks() -> None:
+    """Between-cycle risk pass that spends zero odds-api quota.
+
+    Resolves pending orders, reconciles (with the outage guard), snapshots
+    paper CLV, settles paper trades, and runs stop-losses off Kalshi
+    midpoints. Never places new entries. Each step is isolated so one API
+    failure cannot purge positions or kill the loop.
+    """
+    try:
+        for ticker in list(active_positions.keys()):
+            resolve_pending_order(ticker)
+    except Exception as e:
+        logging.warning(f"Risk check: pending-order pass failed: {e}")
+    try:
+        reconcile_with_exchange()
+    except Exception as e:
+        logging.warning(f"Risk check: reconcile failed, keeping local state: {e}")
+    try:
+        snapshot_paper_clv()
+        resolve_paper_trades()
+    except Exception as e:
+        logging.warning(f"Risk check: paper settlement pass failed: {e}")
+    try:
+        check_stop_losses(None)
+    except Exception as e:
+        logging.warning(f"Risk check: stop-loss pass failed: {e}")
+
+
+def sleep_with_risk_checks(total_seconds: int) -> None:
+    """Sleep between full cycles, waking for Kalshi-only risk checks.
+
+    The full odds cycle cadence (and its quota maths) is unchanged; risk
+    checks only read Kalshi. Respects the shutdown signal within ~1s.
+    """
+    deadline = time.time() + total_seconds
+    next_risk = time.time() + RISK_CHECK_INTERVAL_SECONDS
+    while not _shutdown:
+        now_ts = time.time()
+        if now_ts >= deadline:
+            break
+        if RISK_CHECK_INTERVAL_SECONDS > 0 and now_ts >= next_risk:
+            logging.info("Kalshi-only risk check (no odds-api quota spent).")
+            run_kalshi_only_risk_checks()
+            next_risk = time.time() + RISK_CHECK_INTERVAL_SECONDS
+            continue
+        time.sleep(min(1.0, max(0.0, deadline - now_ts)))
+
 _shutdown = False
 
 
@@ -1420,6 +1848,24 @@ def preflight() -> bool:
             f"raise it (or the floor, deliberately) before trading real money on it."
         )
         return False
+
+    if not DRY_RUN:
+        settled = len(paper_ledger.get("closed", []))
+        if settled < LIVE_MIN_PAPER_TRADES:
+            logging.critical(
+                f"Paper-first gate: only {settled} settled paper trades "
+                f"(< {LIVE_MIN_PAPER_TRADES}). Live trading refused; run DRY_RUN "
+                f"and judge CLV/calibration before risking real money."
+            )
+            return False
+        losses = trailing_paper_losses()
+        if losses >= MAX_CONSECUTIVE_PAPER_LOSSES:
+            logging.critical(
+                f"Drawdown circuit breaker: {losses} consecutive paper losses "
+                f"(>= {MAX_CONSECUTIVE_PAPER_LOSSES}). Live trading refused until "
+                f"the strategy is reviewed."
+            )
+            return False
 
     if not os.path.exists(KALSHI_KEY_PATH):
         logging.critical(f"Private key not found at {KALSHI_KEY_PATH}")
@@ -1524,10 +1970,10 @@ if __name__ == "__main__":
             logging.critical(f"FATAL EXCEPTION IN LOOP: {crash}", exc_info=True)
         if _shutdown:
             break
-        logging.info(f"Cycle complete. Sleeping {CYCLE_SLEEP_SECONDS}s.")
-        for _ in range(CYCLE_SLEEP_SECONDS):
-            if _shutdown:
-                break
-            time.sleep(1)
+        logging.info(
+            f"Cycle complete. Sleeping {CYCLE_SLEEP_SECONDS}s with Kalshi-only "
+            f"risk checks every {RISK_CHECK_INTERVAL_SECONDS}s."
+        )
+        sleep_with_risk_checks(CYCLE_SLEEP_SECONDS)
 
     logging.info("Shutdown complete. Open positions remain on the exchange.")
