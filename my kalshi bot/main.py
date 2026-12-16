@@ -6,6 +6,7 @@ import time
 import uuid
 import signal
 import calendar
+import hashlib
 import logging
 from datetime import datetime
 import unicodedata
@@ -308,7 +309,12 @@ def kalshi_get(endpoint: str, params: Optional[Dict[str, Any]] = None) -> Dict[s
     """Signed GET against the Kalshi REST API, returning the raw JSON body."""
     headers = _get_signer().create_auth_headers("GET", API_PATH_PREFIX + endpoint)
     resp = requests.get(API_BASE + endpoint, headers=headers, params=params or {}, timeout=15)
-    resp.raise_for_status()
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError as e:
+        raise RuntimeError(
+            f"Kalshi GET {endpoint} failed: {kalshi_http_error_summary(e)}"
+        ) from None
     return resp.json()
 
 def kalshi_post(endpoint: str, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -317,9 +323,137 @@ def kalshi_post(endpoint: str, body: Dict[str, Any]) -> Dict[str, Any]:
     headers["Content-Type"] = "application/json"
     resp = requests.post(API_BASE + endpoint, headers=headers, json=body, timeout=15)
     if resp.status_code >= 400:
-        # Log status + endpoint only: resp.text can carry sensitive payloads.
-        raise RuntimeError(f"HTTP {resp.status_code} on POST {endpoint}")
+        # Status + whitelisted error code/details only: resp.text can carry
+        # sensitive payloads, so the raw body is never logged.
+        summary = kalshi_http_error_summary(
+            requests.HTTPError(response=resp)
+        )
+        raise RuntimeError(f"{summary} on POST {endpoint}")
     return resp.json()
+
+# =====================================================================
+# SANITIZED PREFLIGHT DIAGNOSTICS
+# =====================================================================
+# Runs #205/#206 failed with bare HTTP 401s from both Kalshi and Odds, and
+# the old logs carried neither service's error code, so a wrong key, a
+# mismatched key pair, and a location restriction all looked identical.
+# These helpers log ONLY whitelisted, non-secret fields: HTTP status plus
+# the service's own error code/details. Headers, request URLs (the Odds
+# key rides in the query string), balances, and secret values never log.
+
+def _scrub_secret(text: str, secret: str) -> str:
+    """Remove a secret value and any apiKey=... query value from text."""
+    if secret:
+        text = text.replace(secret, "<redacted>")
+    return re.sub(r"(apiKey=)[^&\s'\"]+", r"\1<redacted>", text)
+
+
+def _error_payload(exc: Exception) -> Tuple[Optional[int], Dict[str, Any]]:
+    """(HTTP status, JSON body dict) from a requests HTTPError, else (None, {})."""
+    resp = getattr(exc, "response", None)
+    if resp is None:
+        return None, {}
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = {}
+    return getattr(resp, "status_code", None), payload if isinstance(payload, dict) else {}
+
+
+def _nested_error(payload: Dict[str, Any]) -> Dict[str, Any]:
+    err = payload.get("error")
+    return err if isinstance(err, dict) else {}
+
+
+def kalshi_http_error_summary(exc: Exception) -> str:
+    """Sanitized Kalshi error: status + error code/details only.
+
+    Kalshi error bodies look like {"error": {"code": ..., "details": ...}}
+    (older shapes put code/details at top level). Anything else in the body
+    -- balance, account fields -- is deliberately not logged.
+    """
+    status, payload = _error_payload(exc)
+    if status is None:
+        return f"{type(exc).__name__}: {_scrub_secret(str(exc), KALSHI_KEY_ID)[:200]}"
+    err = _nested_error(payload)
+    code = err.get("code", payload.get("code"))
+    details = err.get("details", payload.get("details"))
+    parts = [f"HTTP {status}"]
+    if code is not None:
+        parts.append(f"code={code}")
+    if details is not None:
+        parts.append(f"details={_scrub_secret(str(details), KALSHI_KEY_ID)[:200]}")
+    return " ".join(parts)
+
+
+def odds_http_error_summary(exc: Exception) -> str:
+    """Sanitized Odds error: status + error code/message, key scrubbed.
+
+    The Odds key travels as ?apiKey=..., and requests' default HTTPError
+    string embeds the full URL, so the raw exception must never be logged.
+    """
+    status, payload = _error_payload(exc)
+    if status is None:
+        return f"{type(exc).__name__}: {_scrub_secret(str(exc), ODDS_API_KEY)[:200]}"
+    err = _nested_error(payload)
+    code = payload.get("error_code", err.get("code", payload.get("code")))
+    message = payload.get("message", err.get("message"))
+    parts = [f"HTTP {status}"]
+    if code is not None:
+        parts.append(f"error_code={code}")
+    if message is not None:
+        parts.append(f"message={_scrub_secret(str(message), ODDS_API_KEY)[:200]}")
+    return " ".join(parts)
+
+
+def _private_key_public_fingerprint(path: str) -> str:
+    """sha256[:16] of the public PEM derived from the private key file.
+
+    Lets a run log prove WHICH key pair the bot loaded (compare against the
+    public key registered on Kalshi) without logging any private material.
+    Returns a sanitized marker instead of raising on missing/bad files.
+    """
+    try:
+        with open(path, "rb") as fh:
+            pem = fh.read()
+    except OSError:
+        return "unavailable (key file unreadable)"
+    try:
+        from cryptography.hazmat.primitives import serialization
+        key = serialization.load_pem_private_key(pem, password=None)
+        public_pem = key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    except Exception:
+        return "unavailable (key parse failed)"
+    return hashlib.sha256(public_pem).hexdigest()[:16]
+
+
+def log_startup_diagnostics() -> None:
+    """Non-secret credential fingerprints, logged once at preflight.
+
+    Length/UUID/hash checks catch the classic secret-paste failures --
+    truncated value, wrong secret in the slot, stale key file -- from the
+    run log alone, without printing any secret value.
+    """
+    try:
+        uuid.UUID(KALSHI_KEY_ID)
+        key_id_uuid_valid = True
+    except (ValueError, AttributeError, TypeError):
+        key_id_uuid_valid = False
+    logging.info(
+        f"DIAG Kalshi key ID: length={len(KALSHI_KEY_ID)} "
+        f"uuid_valid={key_id_uuid_valid}"
+    )
+    logging.info(
+        "DIAG Kalshi private key: public_key_sha256[:16]="
+        f"{_private_key_public_fingerprint(KALSHI_KEY_PATH)}"
+    )
+    logging.info(
+        f"DIAG Odds API key: length={len(ODDS_API_KEY)} "
+        f"sha256[:8]={hashlib.sha256(ODDS_API_KEY.encode()).hexdigest()[:8]}"
+    )
 
 # =====================================================================
 # STATE & PERSISTENCE LAYER
@@ -1272,7 +1406,12 @@ def fetch_league_odds(sport_key: str) -> Tuple[Optional[List[Dict[str, Any]]], O
         params={"apiKey": ODDS_API_KEY, "regions": "eu", "markets": "h2h"},  # 1 region x 1 market = 1 credit; all EU books included for consensus check
         timeout=10,
     )
-    res.raise_for_status()
+    try:
+        res.raise_for_status()
+    except requests.HTTPError as e:
+        raise RuntimeError(
+            f"Odds odds request for {sport_key} failed: {odds_http_error_summary(e)}"
+        ) from None
     remaining = res.headers.get("x-requests-remaining")
     return res.json(), (int(float(remaining)) if remaining is not None else None)
 
@@ -1838,6 +1977,7 @@ def _handle_signal(signum, _frame):
 
 def preflight() -> bool:
     """Fail fast and loudly on a misconfigured start, rather than mid-trade."""
+    log_startup_diagnostics()
     ok = True
 
     if not DRY_RUN and MIN_EV_THRESHOLD < LIVE_MIN_EV_FLOOR:
@@ -1879,7 +2019,7 @@ def preflight() -> bool:
         else:
             logging.info(f"Authenticated. Balance: ${bankroll:.2f}")
     except Exception as e:
-        logging.critical(f"Balance check failed: {e}")
+        logging.critical(f"Balance check failed: {kalshi_http_error_summary(e)}")
         ok = False
 
     try:
@@ -1903,7 +2043,7 @@ def preflight() -> bool:
             f"~{est_per_cycle * cycles_per_day:.0f}/day at a {CYCLE_SLEEP_SECONDS}s cadence."
         )
     except Exception as e:
-        logging.critical(f"Odds API check failed: {e}")
+        logging.critical(f"Odds API check failed: {odds_http_error_summary(e)}")
         ok = False
 
     total_markets = 0
