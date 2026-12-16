@@ -180,8 +180,12 @@ MAX_ORDER_AGE_SECONDS = 900        # Cancel a resting entry order after 15 minut
 PAPER_LEDGER_FILE = os.path.join(BASE_DIR, f"paper_trades_{KALSHI_ENV}.json")
 
 API_PATH_PREFIX = "/trade-api/v2"
+# Prod host: Kalshi docs recommend external-api.kalshi.com. The legacy
+# api.elections.kalshi.com host returned 401 NOT_FOUND for a valid prod
+# API key (run #208), so prod must use the recommended host. The signed
+# path (/trade-api/v2/...) is identical on both hosts.
 API_BASE = (
-    "https://api.elections.kalshi.com" + API_PATH_PREFIX
+    "https://external-api.kalshi.com" + API_PATH_PREFIX
     if KALSHI_ENV == "prod"
     else "https://demo-api.kalshi.co" + API_PATH_PREFIX
 )

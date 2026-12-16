@@ -151,6 +151,18 @@ def test_startup_diagnostics_fingerprints():
         bot.KALSHI_KEY_ID, bot.KALSHI_KEY_PATH, bot.ODDS_API_KEY = orig
 
 
+def test_prod_api_host_is_external_api():
+    # Run #208: valid prod key got 401 NOT_FOUND on the legacy
+    # api.elections.kalshi.com host; Kalshi docs recommend
+    # external-api.kalshi.com for prod. Demo host stays unchanged.
+    with open(os.path.join(BOT_DIR, "main.py")) as fh:
+        source = fh.read()
+    assert '"https://external-api.kalshi.com" + API_PATH_PREFIX' in source
+    assert "api.elections.kalshi.com\" + API_PATH_PREFIX" not in source
+    assert '"https://demo-api.kalshi.co" + API_PATH_PREFIX' in source
+    assert bot.API_PATH_PREFIX == "/trade-api/v2"
+
+
 if __name__ == "__main__":
     for name, fn in sorted(list(globals().items())):
         if name.startswith("test_") and callable(fn):
