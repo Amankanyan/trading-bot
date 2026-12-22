@@ -133,7 +133,15 @@ MAX_SPREAD_CENTS = _env_int("MAX_SPREAD_CENTS", 4)  # Reject if spread > 4c
 # A 4c spread on a 20c contract is a 20% round-trip tax; cap spread relative
 # to price as well as absolutely.
 MAX_SPREAD_FRACTION = _env_float("MAX_SPREAD_FRACTION", 0.15)
-MAX_ODDS_AGE_SECONDS = _env_int("MAX_ODDS_AGE_SECONDS", 900)  # odds older than 15m are stale
+# Base stale-odds limit near kickoff. A Pinnacle quote for a match days away
+# may legitimately not move for hours (last_update only changes when the
+# price changes), so applying a flat 15-minute limit at every horizon can
+# silently filter nearly the whole slate. max_odds_age_seconds() therefore
+# scales the limit with time to kickoff while keeping this strict 15-minute
+# protection in the final hours, when team news moves prices fastest. The
+# consensus veto and 12pp edge sanity cap remain as stale/mapping guards at
+# every horizon; EV/price/spread gates are unchanged.
+MAX_ODDS_AGE_SECONDS = _env_int("MAX_ODDS_AGE_SECONDS", 900)
 # Entry timing window: too close to kickoff means team news/lineups may not be
 # in the sharp price yet (or already moved Kalshi); too far out ties capital
 # up in a price that will move for days. 30m-72h is the default window.
@@ -191,13 +199,16 @@ API_BASE = (
 )
 # QUOTA (verified Dec 2026): the-odds-api Starter plan = 500 requests/month,
 # resetting on the 1st of each month; 1 credit per league odds request
-# (regions=eu; all EU books in the same response for the consensus check). This bot spends 6 credits/cycle (one
-# per league below); the GitHub Actions cron runs 9x/week, i.e. ~38-40
-# runs/month x 6 = ~216-240 credits/month, leaving ~260-284 headroom.
-# DO NOT raise the cron frequency or add odds-api calls per cycle without
-# re-doing this maths. /v4/sports (quota check) is free and costs 0 credits;
-# each manual workflow_dispatch run costs 6 credits. The engine already
-# stops fetching leagues once x-requests-remaining drops below MIN_ODDS_QUOTA.
+# (regions=eu; all EU books in the same response for the consensus check).
+# This bot spends 6 credits/cycle (one per league below). GitHub Actions
+# cron runs 9x/week and the default 4h cycle sleep below lets each ~355m
+# job complete 2 evaluation cycles, i.e. 9 x 2 x 6 = 108 credits/week,
+# roughly 432 credits in a 4-week month (~468 in an average month) --
+# inside the 500 budget, with MIN_ODDS_QUOTA as the hard guard. A 2h sleep
+# (3 cycles/job, ~648/month) would bust the free quota, so do not shorten
+# it or raise cron frequency without re-doing this maths. /v4/sports
+# (quota check) is free and costs 0 credits; each manual workflow_dispatch
+# run costs 6 credits per cycle it completes.
 # The odds API free tier allows ~500 requests/month, and each league costs one
 # request per cycle. Scanning every soccer league the-odds-api offers (45+)
 # would burn the monthly quota in hours, so this is a deliberately curated
@@ -220,13 +231,49 @@ LEAGUE_MAP: Dict[str, str] = {
     "soccer_saudi_arabia_pro_league": "KXSAUDIPLGAME",
 }
 SERIES_TO_SPORT: Dict[str, str] = {v: k for k, v in LEAGUE_MAP.items()}
-# NOTE: this value does NOT control the cloud bot's actual cadence. Each
-# GitHub Actions job only ever completes ONE cycle before the hosted
-# runner's own ~6h timeout kills it — it never lives long enough to reach
-# this sleep and loop internally. The real cadence lever for the cloud bot
-# is the cron schedule in .github/workflows/trading-bot.yml. This constant
-# only matters for a long-lived local process (none currently running).
-CYCLE_SLEEP_SECONDS = int(os.environ.get("CYCLE_SLEEP_SECONDS", str(18 * 3600)))
+# Default 4h between full evaluation cycles. The old 18h default exceeded
+# GitHub Actions' ~355-minute job limit, so every scheduled job was killed
+# during its first sleep and only ever evaluated once, at startup. 4h lets
+# a second cycle run before the timeout while staying inside the Odds free
+# quota (see QUOTA maths above). Kalshi-only risk checks (zero Odds quota)
+# still run every RISK_CHECK_INTERVAL_SECONDS during the sleep.
+DEFAULT_CYCLE_SLEEP_SECONDS = 4 * 3600
+# In GitHub Actions an explicitly configured sleep is capped at the default
+# so a stale/long env value cannot re-create the one-cycle-per-job problem.
+GITHUB_ACTIONS_MAX_CYCLE_SLEEP_SECONDS = DEFAULT_CYCLE_SLEEP_SECONDS
+
+
+def resolve_cycle_sleep_seconds(raw_value: Optional[str] = None,
+                                in_github_actions: Optional[bool] = None) -> int:
+    """Resolve the cycle sleep, capping it inside GitHub Actions.
+
+    Outside GitHub Actions an explicit CYCLE_SLEEP_SECONDS is respected
+    as-is (long-lived local process). Inside GitHub Actions it is capped
+    at 4h so a second evaluation cycle fits before the ~355m job limit.
+    Unparseable/non-positive values fall back to the 4h default.
+    """
+    if raw_value is None:
+        raw_value = os.environ.get("CYCLE_SLEEP_SECONDS")
+    if in_github_actions is None:
+        in_github_actions = os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true"
+    if raw_value is None or str(raw_value).strip() == "":
+        return DEFAULT_CYCLE_SLEEP_SECONDS
+    try:
+        seconds = int(float(str(raw_value).strip()))
+    except (TypeError, ValueError):
+        logging.warning(
+            f"Ignoring unparseable CYCLE_SLEEP_SECONDS={raw_value!r}; "
+            f"using {DEFAULT_CYCLE_SLEEP_SECONDS}"
+        )
+        return DEFAULT_CYCLE_SLEEP_SECONDS
+    if seconds <= 0:
+        return DEFAULT_CYCLE_SLEEP_SECONDS
+    if in_github_actions:
+        return min(seconds, GITHUB_ACTIONS_MAX_CYCLE_SLEEP_SECONDS)
+    return seconds
+
+
+CYCLE_SLEEP_SECONDS = resolve_cycle_sleep_seconds()
 MIN_ODDS_QUOTA = 10                # Stop pulling more leagues once remaining quota drops below this
 
 # =====================================================================
@@ -1420,6 +1467,94 @@ def fetch_league_odds(sport_key: str) -> Tuple[Optional[List[Dict[str, Any]]], O
     return res.json(), (int(float(remaining)) if remaining is not None else None)
 
 
+
+# =====================================================================
+# CYCLE SUMMARY (why a cycle did/did not trade, without log spam)
+# =====================================================================
+# Run #217 (Dec 2026) scanned 201 open markets, logged zero candidate or
+# skip lines, then slept 18h: every event had been dropped by a silent
+# pre-candidate filter (kickoff window / Pinnacle presence / odds age), so
+# the log could not distinguish "no value" from "never evaluated". The
+# counters below record every filter reason once per cycle (aggregate and
+# per league) and are logged as one summary block at the end of the cycle.
+
+def new_cycle_summary() -> Dict[str, Any]:
+    return {
+        "events_seen": 0,
+        "events_evaluated": 0,
+        "candidates_seen": 0,
+        "candidates_evaluated": 0,
+        "trades_placed": 0,
+        "nearest_future_kickoff_hours": None,
+        "max_stale_odds_age_seconds": None,
+        "reasons": {},
+        "by_league": {},
+    }
+
+
+def cycle_bump(summary: Dict[str, Any], reason: str,
+               sport_key: Optional[str] = None, amount: int = 1) -> None:
+    summary["reasons"][reason] = summary["reasons"].get(reason, 0) + amount
+    if sport_key:
+        league = summary["by_league"].setdefault(sport_key, {})
+        league[reason] = league.get(reason, 0) + amount
+
+
+def max_odds_age_seconds(seconds_to_kickoff: float) -> int:
+    """Stale-odds limit scaled by time to kickoff.
+
+    Near kickoff (<=6h) the strict base limit applies: team news/lineups
+    move sharp prices quickly and an old quote is dangerous. Further out,
+    an unchanged Pinnacle price legitimately keeps an old last_update for
+    hours, so the limit relaxes (<=24h: 2h, >24h: 12h) instead of
+    filtering the whole slate. MAX_ODDS_AGE_SECONDS overrides the base
+    tier; the farther tiers never go below it.
+    """
+    base = MAX_ODDS_AGE_SECONDS
+    if seconds_to_kickoff <= 6 * 3600:
+        return base
+    if seconds_to_kickoff <= 24 * 3600:
+        return max(base, 2 * 3600)
+    return max(base, 12 * 3600)
+
+
+def format_cycle_summary(summary: Dict[str, Any]) -> str:
+    reasons = summary.get("reasons", {})
+    reason_text = ", ".join(
+        f"{reason}={reasons[reason]}" for reason in sorted(reasons)
+    ) or "none"
+    nearest = summary.get("nearest_future_kickoff_hours")
+    nearest_text = f"{nearest:.1f}h" if nearest is not None else "none"
+    max_stale = summary.get("max_stale_odds_age_seconds")
+    stale_text = f"{max_stale / 3600:.1f}h" if max_stale is not None else "none"
+    lines = [
+        "CYCLE SUMMARY: "
+        f"events_seen={summary.get('events_seen', 0)} "
+        f"events_evaluated={summary.get('events_evaluated', 0)} "
+        f"candidates_seen={summary.get('candidates_seen', 0)} "
+        f"candidates_evaluated={summary.get('candidates_evaluated', 0)} "
+        f"trades_placed={summary.get('trades_placed', 0)} "
+        f"nearest_future_kickoff={nearest_text} "
+        f"max_stale_odds_age={stale_text}",
+        f"CYCLE SUMMARY reasons: {reason_text}",
+    ]
+    for sport_key in sorted(summary.get("by_league", {})):
+        league_reasons = summary["by_league"][sport_key]
+        if league_reasons:
+            lines.append(
+                f"CYCLE SUMMARY {sport_key}: " + ", ".join(
+                    f"{reason}={league_reasons[reason]}"
+                    for reason in sorted(league_reasons)
+                )
+            )
+    return "\n".join(lines)
+
+
+def log_cycle_summary(summary: Dict[str, Any]) -> None:
+    for line in format_cycle_summary(summary).splitlines():
+        logging.info(line)
+
+
 def run_trading_engine() -> None:
     global active_positions
 
@@ -1437,6 +1572,7 @@ def run_trading_engine() -> None:
             logging.error("Live balance unavailable — aborting cycle, no orders placed.")
             return
     committed_this_cycle = 0.0
+    summary = new_cycle_summary()
 
     # 1. Fetch Sharp Odds for every configured league, stopping early if quota runs low.
     events_by_league: Dict[str, List[Dict[str, Any]]] = {}
@@ -1450,21 +1586,26 @@ def run_trading_engine() -> None:
                         f"ODDS QUOTA EXHAUSTED: {remaining} requests left after {sport_key}. "
                         f"Skipping remaining leagues this cycle."
                     )
+                    cycle_bump(summary, "odds_quota_exhausted", sport_key)
                     break
                 if remaining < MIN_ODDS_QUOTA * 5:
                     logging.warning(f"Odds quota low: {remaining} requests remaining.")
         except Exception as e:
             logging.error(f"Sharp odds API unreachable for {sport_key}: {e}")
+            cycle_bump(summary, "odds_fetch_error", sport_key)
             continue
 
     if not events_by_league:
         logging.error("No odds data fetched for any league this cycle.")
+        log_cycle_summary(summary)
         return
 
     # 2. Synchronize Kalshi Market State, one series per league
     markets_by_league = fetch_all_league_markets()
     if not any(markets_by_league.values()):
         logging.error("No open markets found in any configured league.")
+        cycle_bump(summary, "no_kalshi_markets_any_league")
+        log_cycle_summary(summary)
         return
 
     # 3. Reconcile resting/pending orders, then sync against the exchange
@@ -1500,7 +1641,12 @@ def run_trading_engine() -> None:
     # --- STEP 2: ALPHA ENTRY ENGINE ---
     for sport_key, events in events_by_league.items():
         kalshi_markets = markets_by_league.get(sport_key, [])
+        summary["events_seen"] += len(events)
         if not kalshi_markets:
+            if events:
+                cycle_bump(summary, "no_kalshi_markets_for_league", sport_key)
+                cycle_bump(summary, "events_skipped_no_kalshi_markets",
+                           sport_key, amount=len(events))
             continue
 
         for event in events:
@@ -1512,38 +1658,59 @@ def run_trading_engine() -> None:
                 try:
                     match_ts = calendar.timegm(time.strptime(commence_time, "%Y-%m-%dT%H:%M:%SZ"))
                 except Exception:
+                    cycle_bump(summary, "bad_kickoff_time", sport_key)
                     continue
 
             # Entry timing window: no live/near-kickoff entries, and nothing
             # so far out that the price is mostly noise about team news that
             # has not happened yet. Unknown kickoff = cannot verify = skip.
             if not match_ts:
+                cycle_bump(summary, "unknown_kickoff", sport_key)
                 continue
             seconds_to_kickoff = match_ts - now_ts
+            if seconds_to_kickoff > 0:
+                hours = seconds_to_kickoff / 3600.0
+                nearest = summary["nearest_future_kickoff_hours"]
+                if nearest is None or hours < nearest:
+                    summary["nearest_future_kickoff_hours"] = hours
             if seconds_to_kickoff <= PRE_MATCH_LOCKOUT_SECONDS:
+                cycle_bump(summary, "kickoff_too_soon_or_past", sport_key)
                 continue
             if seconds_to_kickoff > MAX_HOURS_TO_KICKOFF * 3600:
+                cycle_bump(summary, "kickoff_too_far", sport_key)
                 continue
 
             pinnacle_book = _pinnacle_bookmaker(event)
             if pinnacle_book is None:
+                cycle_bump(summary, "missing_pinnacle_book", sport_key)
                 continue
             last_update = pinnacle_book.get('last_update')
+            if not last_update:
+                cycle_bump(summary, "missing_odds_timestamp", sport_key)
             if last_update:
                 # A bad timestamp used to kill the whole cycle (ValueError
                 # was not caught here): unparseable now means "skip this
                 # event", never "abort the engine and its stop-losses".
                 update_ts = _parse_odds_ts(last_update)
                 if update_ts is None:
+                    cycle_bump(summary, "bad_odds_timestamp", sport_key)
                     continue
-                if (now_ts - update_ts) > MAX_ODDS_AGE_SECONDS:
+                odds_age = now_ts - update_ts
+                if odds_age > max_odds_age_seconds(seconds_to_kickoff):
+                    cycle_bump(summary, "stale_odds", sport_key)
+                    max_stale = summary["max_stale_odds_age_seconds"]
+                    if max_stale is None or odds_age > max_stale:
+                        summary["max_stale_odds_age_seconds"] = odds_age
                     continue
             pinnacle_outcomes = _pinnacle_h2h_outcomes(event)
             if pinnacle_outcomes is None:
+                cycle_bump(summary, "missing_pinnacle_outcomes", sport_key)
                 continue
             devigged_probs = get_devigged_probs(pinnacle_outcomes)
             if not devigged_probs:
+                cycle_bump(summary, "devig_failed", sport_key)
                 continue
+            summary["events_evaluated"] += 1
 
             home_team = event.get("home_team", "")
             away_team = event.get("away_team", "")
@@ -1566,19 +1733,26 @@ def run_trading_engine() -> None:
                     matches = find_tie_ticker(home_team, away_team, kalshi_markets)
                     candidates.append(("Draw", f"{home_team} vs {away_team}", true_prob, matches))
 
+            summary["candidates_seen"] += len(candidates)
             for search_name, opponent, true_prob, matches in candidates:
                 if not matches:
+                    cycle_bump(summary, "no_kalshi_match", sport_key)
                     logging.info(f"No Kalshi market matched {search_name} vs {opponent} ({sport_key})")
                 for m in matches:
                     ticker = m.get('ticker', '')
                     if ticker in active_positions:
+                        cycle_bump(summary, "already_have_position", sport_key)
                         continue
                     if DRY_RUN and ticker in paper_ledger["open"]:
+                        cycle_bump(summary, "already_open_paper_trade", sport_key)
                         continue
+                    summary["candidates_evaluated"] += 1
                     if new_bets_this_cycle >= MAX_NEW_BETS_PER_CYCLE:
+                        cycle_bump(summary, "cycle_bet_cap", sport_key)
                         logging.info("SKIP cycle: max new bets per cycle reached")
                         continue
                     if new_bets_by_league.get(sport_key, 0) >= MAX_NEW_BETS_PER_LEAGUE_PER_CYCLE:
+                        cycle_bump(summary, "league_bet_cap", sport_key)
                         logging.info(f"SKIP {ticker}: league correlation cap for {sport_key}")
                         continue
                     match_key = match_key_for(
@@ -1586,6 +1760,7 @@ def run_trading_engine() -> None:
                         event_ticker=m.get("event_ticker"), match_ts=match_ts,
                     )
                     if match_key in taken_match_keys:
+                        cycle_bump(summary, "match_already_taken", sport_key)
                         logging.info(f"SKIP {ticker}: already have a bet on this match ({match_key})")
                         continue
 
@@ -1593,19 +1768,23 @@ def run_trading_engine() -> None:
                         ob = kalshi_get(f"/markets/{ticker}/orderbook")
                         best_ask, best_bid, ask_depth, _bid_depth = parse_orderbook_with_depth(ob)
                     except Exception as e:
+                        cycle_bump(summary, "orderbook_error", sport_key)
                         logging.warning(f"Orderbook read failed for {ticker}: {e}")
                         continue
 
                     if not best_ask or not best_bid:
+                        cycle_bump(summary, "empty_book", sport_key)
                         logging.info(f"SKIP {ticker}: empty book (ask={best_ask}, bid={best_bid})")
                         continue
 
                     spread_reason = spread_rejection_reason(best_ask, best_bid)
                     if spread_reason:
+                        cycle_bump(summary, "spread_too_wide", sport_key)
                         logging.info(f"SKIP {ticker}: {spread_reason}")
                         continue
 
                     if best_ask < MIN_PRICE_CENTS:
+                        cycle_bump(summary, "price_below_floor", sport_key)
                         logging.info(
                             f"SKIP {ticker}: ask {best_ask}c < {MIN_PRICE_CENTS}c floor "
                             f"(sub-20c entries: 2W-19L in the paper ledger)"
@@ -1616,6 +1795,7 @@ def run_trading_engine() -> None:
                     # a stale/mapping red flag, not an opportunity.
                     consensus_prob, consensus_books = consensus.get(search_name, (None, 0))
                     if consensus_prob is not None and abs(true_prob - consensus_prob) > MAX_CONSENSUS_DIVERGENCE:
+                        cycle_bump(summary, "consensus_divergence", sport_key)
                         logging.info(
                             f"SKIP {ticker}: Pinnacle {true_prob*100:.1f}% diverges from "
                             f"consensus median {consensus_prob*100:.1f}% "
@@ -1632,6 +1812,7 @@ def run_trading_engine() -> None:
 
                     edge_reason = edge_rejection_reason(raw_edge, ev)
                     if edge_reason:
+                        cycle_bump(summary, "edge_or_ev_rejected", sport_key)
                         logging.info(
                             f"SKIP {ticker}: {edge_reason} "
                             f"(ask {best_ask}c, sharp {true_prob*100:.1f}%, "
@@ -1649,6 +1830,7 @@ def run_trading_engine() -> None:
                         )
                         contracts = int(ask_depth)
                     if contracts <= 0:
+                        cycle_bump(summary, "kelly_size_zero", sport_key)
                         logging.info(f"SKIP {ticker}: Kelly/depth size resolved to 0 contracts")
                         continue
 
@@ -1656,6 +1838,7 @@ def run_trading_engine() -> None:
                     actual_trade_cost = contracts * net_cost
                     exposure = current_total_exposure()
                     if exposure + actual_trade_cost > bankroll * MAX_TOTAL_EXPOSURE:
+                        cycle_bump(summary, "exposure_cap", sport_key)
                         logging.info(
                             f"EXPOSURE GATE: {ticker} blocked. "
                             f"Would add ${actual_trade_cost:.2f} to ${exposure:.2f} "
@@ -1712,6 +1895,7 @@ def run_trading_engine() -> None:
                             raise ValueError(f"No order_id in response: {resp}")
                     except Exception as e:
                         # Order was NEVER accepted by exchange — do NOT create a position entry
+                        cycle_bump(summary, "order_failed", sport_key)
                         logging.critical(f"create_order call failed for {ticker} (client_id={client_id}): {e}")
                         continue
 
@@ -1772,7 +1956,11 @@ def run_trading_engine() -> None:
                         logging.info(f"RESTING: {ticker} order {order_id} awaiting fill")
                         save_positions(active_positions)
                     else:
+                        cycle_bump(summary, "order_dead", sport_key)
                         logging.warning(f"ORDER DEAD: {ticker} order {order_id} — 0 filled, 0 resting.")
+
+    summary["trades_placed"] = new_bets_this_cycle
+    log_cycle_summary(summary)
 
     # --- STEP 3: DEFENSIVE LIQUIDATION & STOP-LOSS ENGINE ---
     check_stop_losses(sharp_probabilities)
